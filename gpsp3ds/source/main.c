@@ -710,6 +710,26 @@ static inline u16 cc_px(const u16 *lut, u16 c) { return lut[((c & 0xFFC0) >> 1) 
  * columns (240 -> 360 for Fit, 400 for Stretch). */
 #define STRIP 16
 
+static bool bottom_game;   /* BottomGBA: the game owns the bottom screen */
+#define BOTTOM_FB_BYTES (320u * 240u * 2u)
+
+/* 240x160 centred 1:1; the panel is rotated: (x,y) -> x*240 + 239-y */
+static void blit_to_bottom(const u16 *src, unsigned pitch)
+{
+   u16 *fb = (u16*)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
+   const u16 *lut = video_thread_enabled ? NULL : cc_table();
+   unsigned x, y;
+   for (y = 0; y < 160; y++, src += pitch)
+   {
+      u16 *dst = fb + 40 * 240 + (239 - (40 + y));
+      for (x = 0; x < 240; x++, dst += 240)
+      {
+         u16 c = src[x];
+         *dst = lut ? lut[((c & 0xFFC0) >> 1) | (c & 0x1F)] : c;
+      }
+   }
+}
+
 static void blit_to_top(const u16 *src, unsigned pitch, gfx3dSide_t side)
 {
    u16 *fb = (u16*)gfxGetFramebuffer(GFX_TOP, side, NULL, NULL);
@@ -722,6 +742,13 @@ static void blit_to_top(const u16 *src, unsigned pitch, gfx3dSide_t side)
    const unsigned W  = (opt_display == 0 ? GBA_W : opt_display == 1 ? 360 : 400) * (wide_mode ? 2 : 1);
    const unsigned x0 = (FW - W) / 2;
    unsigned xs, k, y, j;
+
+   if (bottom_game)
+   {
+      if (side == GFX_LEFT)
+         blit_to_bottom(src, pitch);
+      return;
+   }
 
    for (xs = 0; xs < GBA_W; xs += STRIP)
    {
@@ -1390,7 +1417,13 @@ static void frame_hook(const unsigned short *left, const unsigned short *right, 
    t1 = svcGetSystemTick();
    hook_copy_us = (u32)((t1 - t0) / (SYSCLOCK_ARM11 / 1000000));
    /* clean this core's cache for the buffers; the main core can't do it for us */
-   if (fast_flush)
+   if (bottom_game)
+   {
+      if (fast_flush)
+         svcFlushProcessDataCache(CUR_PROCESS_HANDLE,
+               (u32)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL), BOTTOM_FB_BYTES);
+   }
+   else if (fast_flush)
    {
       svcFlushProcessDataCache(CUR_PROCESS_HANDLE,
             (u32)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL), TOP_FB_BYTES);
@@ -1994,9 +2027,31 @@ static u64     bottom_idle_t0;
 static ui_hud  hud_last;
 static bool    hud_have;
 
+static void game_screen(bool on)
+{
+   int i;
+   bottom_game = on;
+   if (R_SUCCEEDED(gspLcdInit()))
+   {
+      if (on) GSPLCD_PowerOffBacklight(GSPLCD_SCREEN_TOP);
+      else    GSPLCD_PowerOnBacklight(GSPLCD_SCREEN_TOP);
+      gspLcdExit();
+   }
+   if (!on)
+      return;
+   for (i = 0; i < 2; i++)
+   {
+      u8 *fb = gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
+      memset(fb, 0, BOTTOM_FB_BYTES);
+      GSPGPU_FlushDataCache(fb, BOTTOM_FB_BYTES);
+      gfxScreenSwapBuffers(GFX_BOTTOM, false);
+      gspWaitForVBlank();
+   }
+}
+
 static void hud_show(void)
 {
-   if (guide_shown || !hud_have || bottom_lcd_off)
+   if (bottom_game || guide_shown || !hud_have || bottom_lcd_off)
       return;
    if (opt_bottom == 1)
       scr_hud(&hud_last);
@@ -2030,7 +2085,7 @@ static void bottom_wake(void)
 
 static void bottom_check_idle(void)
 {
-   if (opt_bottom != 2 || bottom_asleep || guide_shown ||
+   if (bottom_game || opt_bottom != 2 || bottom_asleep || guide_shown ||
        svcGetSystemTick() - bottom_idle_t0 < BOTTOM_IDLE_TICKS)
       return;
    bottom_asleep = true;
@@ -2041,6 +2096,14 @@ static void bottom_check_idle(void)
 static void apt_hook(APT_HookType hook, void *param)
 {
    (void)param;
+   if (bottom_game && R_SUCCEEDED(gspLcdInit()))
+   {
+      if (hook == APTHOOK_ONSUSPEND || hook == APTHOOK_ONSLEEP || hook == APTHOOK_ONEXIT)
+         GSPLCD_PowerOnBacklight(GSPLCD_SCREEN_TOP);
+      else
+         GSPLCD_PowerOffBacklight(GSPLCD_SCREEN_TOP);
+      gspLcdExit();
+   }
    /* the HOME Menu and the closing app need the bottom screen lit */
    if ((hook == APTHOOK_ONSUSPEND || hook == APTHOOK_ONEXIT) && bottom_lcd_off)
    {
@@ -3176,7 +3239,7 @@ static const char *menu_change(int id, int dir, bool has_value, int value)
          if (opt_gpu && !gpu_ok)
          {
             gpu_guard_set("starting the GPU (menu)");
-            gpu_ok = gpu_init();
+            gpu_ok = false;   /* BottomGBA: was gpu_init() */
             if (gpu_ok)
             {
                gpu_irq_hook();
@@ -3702,6 +3765,7 @@ static void run_game(void)
    skip_phase = 0;
    work_ms_avg = 16.0f;
    audio_q_avg = AUDIO_TARGET;
+   game_screen(true);
 
    while (aptMainLoop())
    {
@@ -3710,6 +3774,8 @@ static void run_game(void)
       hidScanInput();
       keys_held = hidKeysHeld();
       gyro_update();
+      guide_shown = false;   /* the guide would cover the game */
+      guide_dirty = false;
       open_menu = (hidKeysDown() & KEY_TOUCH) != 0;
       if (keys_held & KEY_TOUCH)
       {
@@ -3751,8 +3817,10 @@ static void run_game(void)
       {
          frame_present_deferred();
          guide_save_pos();
+         game_screen(false);
          if (!game_menu())
             return;
+         game_screen(true);
          guide_invalidate();   /* the menu drew over the canvas */
          guide_dirty = guide_shown;
          bottom_idle_t0 = svcGetSystemTick();
@@ -3782,7 +3850,12 @@ static void run_game(void)
       t1 = svcGetSystemTick();
 
       audio_submit();
-      if (frame_ready)
+      if (frame_ready && bottom_game)
+      {
+         flush_gpu(gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL), BOTTOM_FB_BYTES);
+         gfxScreenSwapBuffers(GFX_BOTTOM, false);
+      }
+      else if (frame_ready)
       {
          flush_gpu(gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL), TOP_FB_BYTES);
          if (stereo_mode)
@@ -3954,6 +4027,7 @@ static void run_game(void)
          hud_now = false;
       }
    }
+   game_screen(false);
 }
 
 /* Started with a game (forwarders / HOME Menu shortcuts pass the ROM path
@@ -4078,7 +4152,7 @@ int main(int argc, char **argv)
    if (opt_gpu)
    {
       gpu_guard_set("starting the GPU");
-      gpu_ok = gpu_init();
+      gpu_ok = false;   /* BottomGBA: was gpu_init() */
       if (gpu_ok)
       {
          gpu_irq_hook();
@@ -4156,7 +4230,7 @@ int main(int argc, char **argv)
    return 0;
 }
 
-static int opt_gpu_fwd(void) { return opt_gpu; }
+static int opt_gpu_fwd(void) { return 0; }   /* BottomGBA */
 static int opt_smooth_fwd(void) { return opt_smooth; }
 static void profile_load_fwd(void) { profile_load(); }
 static void profile_leave_fwd(void) { profile_leave(); }
